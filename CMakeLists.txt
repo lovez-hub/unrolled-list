@@ -14,6 +14,7 @@ if(BUILD_TESTING)
     find_package(GTest CONFIG REQUIRED)
     add_executable(unit_tests
         tests/req_ut.cpp
+        tests/boundaries.cpp
     )
     target_include_directories(unit_tests PRIVATE lib)
     target_link_libraries(unit_tests PRIVATE GTest::gtest_main GTest::gmock)

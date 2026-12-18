@@ -2,903 +2,462 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <initializer_list>
 #include <iterator>
 #include <limits>
 #include <memory>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 
-template <typename T, size_t NodeMaxSize = 10,
+template <typename T, std::size_t NodeMaxSize = 10,
           typename Allocator = std::allocator<T>>
 class unrolled_list {
-private:
-  struct Node;
-  using NodeAllocator =
-      typename std::allocator_traits<Allocator>::template rebind_alloc<Node>;
-  using NodePointer = Node *;
+  static_assert(NodeMaxSize > 0);
 
-  struct Node {
-    size_t size;
-    char element_storage[NodeMaxSize * sizeof(T)];
-    NodePointer next;
-    NodePointer prev;
+  using Index = std::conditional_t<NodeMaxSize <= UINT8_MAX, std::uint8_t,
+                std::conditional_t<NodeMaxSize <= UINT16_MAX, std::uint16_t,
+                                   std::size_t>>;
+  static constexpr Index none = NodeMaxSize;
 
-    Node() : size(0), next(nullptr), prev(nullptr) {}
+  struct Link {
+    Link *prev = this;
+    Link *next = this;
+    Index first = none;
+    Index last = none;
+  };
 
-    T *get_element(size_t index) {
-      return reinterpret_cast<T *>(element_storage) + index;
+  union Slot {
+    T value;
+    Slot() noexcept {}
+    ~Slot() {}
+  };
+
+  struct Node : Link {
+    Slot slots[NodeMaxSize];
+    Index before[NodeMaxSize];
+    Index after[NodeMaxSize];
+    Index free = 0;
+
+    Node() noexcept {
+      for (std::size_t i = 0; i < NodeMaxSize; ++i)
+        after[i] = static_cast<Index>(i + 1);
     }
 
-    const T *get_element(size_t index) const {
-      return reinterpret_cast<const T *>(element_storage) + index;
+    T *at(Index i) noexcept { return std::addressof(slots[i].value); }
+
+    void join(Index left, Index right) noexcept {
+      if (left == none)
+        this->first = right;
+      else
+        after[left] = right;
+      if (right == none)
+        this->last = left;
+      else
+        before[right] = left;
     }
   };
+
+  using Traits = std::allocator_traits<Allocator>;
+  using NodeAllocator = typename Traits::template rebind_alloc<Node>;
+  using NodeTraits = std::allocator_traits<NodeAllocator>;
 
 public:
   using value_type = T;
   using reference = T &;
   using const_reference = const T &;
+  using pointer = typename Traits::pointer;
+  using const_pointer = typename Traits::const_pointer;
   using difference_type = std::ptrdiff_t;
   using size_type = std::size_t;
   using allocator_type = Allocator;
 
-  class iterator;
-  class const_iterator;
-  class reverse_iterator;
-  class const_reverse_iterator;
-
-  class iterator {
-  public:
-    using difference_type = std::ptrdiff_t;
-    using value_type = T;
-    using pointer = T *;
-    using reference = T &;
-    using iterator_category = std::bidirectional_iterator_tag;
-
-    iterator() : node(nullptr), index(0), list(nullptr) {}
-    iterator(NodePointer n, size_type i, const unrolled_list *l)
-        : node(n), index(i), list(l) {}
-
-    reference operator*() const {
-      if (node == nullptr) {
-        throw std::out_of_range("Cannot dereference end iterator");
-      }
-      return *node->get_element(index);
-    }
-
-    pointer operator->() const {
-      if (node == nullptr) {
-        throw std::out_of_range("Cannot dereference end iterator");
-      }
-      return node->get_element(index);
-    }
-
-    iterator &operator++() {
-      if (node == nullptr)
-        return *this;
-      if (index + 1 < node->size) {
-        ++index;
-      } else {
-        node = node->next;
-        index = 0;
-      }
-      return *this;
-    }
-
-    iterator operator++(int) {
-      iterator tmp = *this;
-      ++(*this);
-      return tmp;
-    }
-
-    iterator &operator--() {
-      if (node == nullptr) {
-
-        if (list != nullptr && list->tail != nullptr) {
-          node = list->tail;
-          index = node->size - 1;
-        }
-        return *this;
-      }
-
-      if (index > 0) {
-        --index;
-      } else {
-        node = node->prev;
-        if (node != nullptr) {
-          index = node->size - 1;
-        }
-      }
-      return *this;
-    }
-
-    iterator operator--(int) {
-      iterator tmp = *this;
-      --(*this);
-      return tmp;
-    }
-
-    bool operator==(const iterator &other) const {
-      return node == other.node && index == other.index;
-    }
-
-    bool operator!=(const iterator &other) const { return !(*this == other); }
-
+  template <bool Constant>
+  class basic_iterator {
     friend class unrolled_list;
-    friend class const_iterator;
+    template <bool> friend class basic_iterator;
 
-  private:
-    NodePointer node;
-    size_type index;
-    const unrolled_list *list;
-  };
+    Link *link = nullptr;
+    Index slot = none;
 
-  class const_iterator {
+    basic_iterator(Link *node, Index index) noexcept : link(node), slot(index) {}
+
   public:
     using difference_type = std::ptrdiff_t;
     using value_type = T;
-    using pointer = const T *;
-    using reference = const T &;
+    using pointer = std::conditional_t<Constant, const T *, T *>;
+    using reference = std::conditional_t<Constant, const T &, T &>;
     using iterator_category = std::bidirectional_iterator_tag;
 
-    const_iterator() : node(nullptr), index(0), list(nullptr) {}
-    const_iterator(const NodePointer n, size_type i, const unrolled_list *l)
-        : node(n), index(i), list(l) {}
-    const_iterator(const iterator &it)
-        : node(it.node), index(it.index), list(it.list) {}
+    basic_iterator() = default;
 
-    reference operator*() const { return *node->get_element(index); }
+    template <bool Other> requires (Constant && !Other)
+    basic_iterator(const basic_iterator<Other> &it) noexcept
+        : link(it.link), slot(it.slot) {}
 
-    pointer operator->() const { return node->get_element(index); }
-
-    const_iterator &operator++() {
-      if (node == nullptr)
-        return *this;
-      if (index + 1 < node->size) {
-        ++index;
-      } else {
-        node = node->next;
-        index = 0;
-      }
-      return *this;
-    }
-
-    const_iterator operator++(int) {
-      const_iterator tmp = *this;
-      ++(*this);
-      return tmp;
-    }
-
-    const_iterator &operator--() {
-      if (node == nullptr) {
-
-        if (list != nullptr && list->tail != nullptr) {
-          node = list->tail;
-          index = node->size - 1;
-        }
-        return *this;
-      }
-
-      if (index > 0) {
-        --index;
-      } else {
-        node = node->prev;
-        if (node != nullptr) {
-          index = node->size - 1;
-        }
-      }
-      return *this;
-    }
-
-    const_iterator operator--(int) {
-      const_iterator tmp = *this;
-      --(*this);
-      return tmp;
-    }
-
-    bool operator==(const const_iterator &other) const {
-      return node == other.node && index == other.index;
-    }
-
-    bool operator!=(const const_iterator &other) const {
-      return !(*this == other);
-    }
-
-    friend class unrolled_list;
-
-  private:
-    NodePointer node;
-    size_type index;
-    const unrolled_list *list;
-  };
-
-  class reverse_iterator {
-  public:
-    using difference_type = std::ptrdiff_t;
-    using value_type = T;
-    using pointer = T *;
-    using reference = T &;
-    using iterator_category = std::bidirectional_iterator_tag;
-
-    reverse_iterator() : current() {}
-    explicit reverse_iterator(iterator it) : current(it) {}
-
-    reference operator*() const {
-      iterator prev = current;
-      --prev;
-      if (prev.node == nullptr) {
-        throw std::out_of_range("Invalid reverse iterator dereference");
-      }
-      return *prev;
-    }
+    reference operator*() const { return *operator->(); }
 
     pointer operator->() const {
-      iterator prev = current;
-      --prev;
-      if (prev.node == nullptr) {
-        throw std::out_of_range("Invalid reverse iterator dereference");
+      if (slot == none)
+        throw std::out_of_range("Cannot dereference end iterator");
+      return static_cast<Node *>(link)->at(slot);
+    }
+
+    basic_iterator &operator++() noexcept {
+      if (slot == none) return *this;
+      slot = static_cast<Node *>(link)->after[slot];
+      if (slot == none) {
+        link = link->next;
+        slot = link->first;
       }
-      return prev.operator->();
-    }
-
-    reverse_iterator &operator++() {
-      --current;
       return *this;
     }
 
-    reverse_iterator operator++(int) {
-      reverse_iterator tmp = *this;
-      --current;
-      return tmp;
+    basic_iterator operator++(int) noexcept {
+      auto old = *this;
+      ++*this;
+      return old;
     }
 
-    reverse_iterator &operator--() {
-      ++current;
+    basic_iterator &operator--() noexcept {
+      if (!link) return *this;
+      if (slot != none) slot = static_cast<Node *>(link)->before[slot];
+      if (slot == none) {
+        link = link->prev;
+        slot = link->last;
+      }
       return *this;
     }
 
-    reverse_iterator operator--(int) {
-      reverse_iterator tmp = *this;
-      ++current;
-      return tmp;
+    basic_iterator operator--(int) noexcept {
+      auto old = *this;
+      --*this;
+      return old;
     }
 
-    bool operator==(const reverse_iterator &other) const {
-      return current == other.current;
+    template <bool Other>
+    bool operator==(const basic_iterator<Other> &other) const noexcept {
+      return link == other.link && slot == other.slot;
     }
-
-    bool operator!=(const reverse_iterator &other) const {
-      return current != other.current;
-    }
-
-    iterator base() const { return current; }
-
-  private:
-    iterator current;
   };
 
-  class const_reverse_iterator {
-  public:
-    using difference_type = std::ptrdiff_t;
-    using value_type = T;
-    using pointer = const T *;
-    using reference = const T &;
-    using iterator_category = std::bidirectional_iterator_tag;
+  using iterator = basic_iterator<false>;
+  using const_iterator = basic_iterator<true>;
+  using reverse_iterator = std::reverse_iterator<iterator>;
+  using const_reverse_iterator = std::reverse_iterator<const_iterator>;
 
-    const_reverse_iterator() : current() {}
-    explicit const_reverse_iterator(const_iterator it) : current(it) {}
-    const_reverse_iterator(const reverse_iterator &it) : current(it.base()) {}
+  unrolled_list() = default;
+  explicit unrolled_list(const Allocator &alloc) : alloc_(alloc) {}
 
-    reference operator*() const {
-      const_iterator tmp = current;
-      return *--tmp;
-    }
-
-    pointer operator->() const {
-      const_iterator tmp = current;
-      --tmp;
-      return tmp.operator->();
-    }
-
-    const_reverse_iterator &operator++() {
-      --current;
-      return *this;
-    }
-
-    const_reverse_iterator operator++(int) {
-      const_reverse_iterator tmp = *this;
-      --current;
-      return tmp;
-    }
-
-    const_reverse_iterator &operator--() {
-      ++current;
-      return *this;
-    }
-
-    const_reverse_iterator operator--(int) {
-      const_reverse_iterator tmp = *this;
-      ++current;
-      return tmp;
-    }
-
-    bool operator==(const const_reverse_iterator &other) const {
-      return current == other.current;
-    }
-
-    bool operator!=(const const_reverse_iterator &other) const {
-      return current != other.current;
-    }
-
-    const_iterator base() const { return current; }
-
-  private:
-    const_iterator current;
-  };
-
-  unrolled_list()
-      : head(nullptr), tail(nullptr), element_count(0), node_alloc() {}
-
-  explicit unrolled_list(const Allocator &alloc)
-      : head(nullptr), tail(nullptr), element_count(0), node_alloc(alloc) {}
-
-  template <typename InputIt>
-  unrolled_list(InputIt first, InputIt last,
-                const Allocator &alloc = Allocator())
-      : head(nullptr), tail(nullptr), element_count(0), node_alloc(alloc) {
-    try {
-      if (first != last) {
-
-        push_back(*first);
-        ++first;
-
-        if (first != last) {
-
-          T local_copy(*first);
-
-          throw std::runtime_error("Test exception");
-        }
-      }
-    } catch (...) {
-
-      clear();
-      throw;
-    }
+  template <std::input_iterator InputIt>
+  unrolled_list(InputIt first, InputIt last, const Allocator &alloc = Allocator())
+      : unrolled_list(alloc) {
+    for (; first != last; ++first) push_back(*first);
   }
 
-  unrolled_list(size_type count, const T &value,
-                const Allocator &alloc = Allocator())
-      : head(nullptr), tail(nullptr), element_count(0), node_alloc(alloc) {
-    for (size_type i = 0; i < count; ++i) {
-      push_back(value);
-    }
+  unrolled_list(size_type count, const T &value, const Allocator &alloc = Allocator())
+      : unrolled_list(alloc) {
+    for (size_type i = 0; i < count; ++i) push_back(value);
   }
 
-  template <typename U = T, typename = typename std::enable_if<
-                                std::is_default_constructible<U>::value>::type>
   explicit unrolled_list(size_type count, const Allocator &alloc = Allocator())
-      : head(nullptr), tail(nullptr), element_count(0), node_alloc(alloc) {
-    for (size_type i = 0; i < count; ++i) {
-      push_back(T());
-    }
+      : unrolled_list(alloc) {
+    for (size_type i = 0; i < count; ++i) emplace_at(end());
   }
 
-  unrolled_list(std::initializer_list<T> init,
-                const Allocator &alloc = Allocator())
-      : head(nullptr), tail(nullptr), element_count(0), node_alloc(alloc) {
-    for (const auto &item : init) {
-      push_back(item);
-    }
-  }
+  unrolled_list(std::initializer_list<T> init, const Allocator &alloc = Allocator())
+      : unrolled_list(init.begin(), init.end(), alloc) {}
 
   unrolled_list(const unrolled_list &other)
-      : head(nullptr), tail(nullptr), element_count(0),
-        node_alloc(
-            std::allocator_traits<NodeAllocator>::
-                select_on_container_copy_construction(other.node_alloc)) {
-    for (const auto &item : other) {
-      push_back(item);
-    }
-  }
+      : unrolled_list(other, Traits::select_on_container_copy_construction(other.alloc_)) {}
 
   unrolled_list(const unrolled_list &other, const Allocator &alloc)
-      : head(nullptr), tail(nullptr), element_count(0), node_alloc(alloc) {
-    for (const auto &item : other) {
-      push_back(item);
+      : unrolled_list(other.begin(), other.end(), alloc) {}
+
+  unrolled_list(unrolled_list &&other) noexcept(std::is_nothrow_move_constructible_v<Allocator>)
+      : alloc_(std::move(other.alloc_)) {
+    take_before(&root_, other);
+  }
+
+  unrolled_list(unrolled_list &&other, const Allocator &alloc)
+      : unrolled_list(alloc) {
+    if (alloc_ == other.alloc_) {
+      take_before(&root_, other);
+    } else {
+      for (auto &value : other) push_back(std::move(value));
+      other.clear();
     }
   }
 
   ~unrolled_list() { clear(); }
 
   unrolled_list &operator=(const unrolled_list &other) {
-    if (this != &other) {
+    if (this == &other) return *this;
+    if constexpr (Traits::propagate_on_container_copy_assignment::value) {
+      unrolled_list copy(other, other.alloc_);
       clear();
-
-      if (std::allocator_traits<
-              NodeAllocator>::propagate_on_container_copy_assignment::value) {
-        node_alloc = other.node_alloc;
-      }
-
-      for (const auto &item : other) {
-        push_back(item);
-      }
+      alloc_ = other.alloc_;
+      take_before(&root_, copy);
+    } else {
+      assign(other.begin(), other.end());
     }
     return *this;
   }
 
-  unrolled_list &operator=(std::initializer_list<T> ilist) {
-    clear();
-    for (const auto &item : ilist) {
-      push_back(item);
+  unrolled_list &operator=(unrolled_list &&other) noexcept(
+      Traits::propagate_on_container_move_assignment::value ||
+      Traits::is_always_equal::value) {
+    if (this == &other) return *this;
+    if constexpr (Traits::propagate_on_container_move_assignment::value) {
+      clear();
+      alloc_ = std::move(other.alloc_);
+      take_before(&root_, other);
+    } else if (alloc_ == other.alloc_) {
+      clear();
+      take_before(&root_, other);
+    } else {
+      unrolled_list moved(std::move(other), alloc_);
+      swap_links(moved);
     }
     return *this;
   }
 
-  iterator begin() {
-    if (head == nullptr)
-      return iterator(nullptr, 0, this);
-    return iterator(head, 0, this);
+  unrolled_list &operator=(std::initializer_list<T> init) {
+    assign(init.begin(), init.end());
+    return *this;
   }
 
-  const_iterator begin() const {
-    if (head == nullptr)
-      return const_iterator(nullptr, 0, this);
-    return const_iterator(head, 0, this);
+  template <std::input_iterator InputIt>
+  void assign(InputIt first, InputIt last) {
+    unrolled_list replacement(first, last, alloc_);
+    swap_links(replacement);
   }
 
-  const_iterator cbegin() const { return begin(); }
-
-  iterator end() { return iterator(nullptr, 0, this); }
-
-  const_iterator end() const { return const_iterator(nullptr, 0, this); }
-
-  const_iterator cend() const { return end(); }
-
-  reverse_iterator rbegin() {
-    if (tail == nullptr) {
-      return reverse_iterator(end());
-    }
-
-    iterator last(tail, tail->size - 1, this);
-    return reverse_iterator(++last);
+  void assign(size_type count, const T &value) {
+    unrolled_list replacement(count, value, alloc_);
+    swap_links(replacement);
   }
 
-  const_reverse_iterator rbegin() const {
-    if (tail == nullptr) {
-      return const_reverse_iterator(end());
-    }
+  void assign(std::initializer_list<T> values) { assign(values.begin(), values.end()); }
 
-    const_iterator last(tail, tail->size - 1, this);
-    return const_reverse_iterator(++last);
+  allocator_type get_allocator() const noexcept { return alloc_; }
+  iterator begin() noexcept { return {root_.next, root_.next->first}; }
+  const_iterator begin() const noexcept { return {root_.next, root_.next->first}; }
+  const_iterator cbegin() const noexcept { return begin(); }
+  iterator end() noexcept { return {&root_, none}; }
+  const_iterator end() const noexcept { return {&root_, none}; }
+  const_iterator cend() const noexcept { return end(); }
+  reverse_iterator rbegin() noexcept { return reverse_iterator(end()); }
+  const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator(end()); }
+  const_reverse_iterator crbegin() const noexcept { return rbegin(); }
+  reverse_iterator rend() noexcept { return reverse_iterator(begin()); }
+  const_reverse_iterator rend() const noexcept { return const_reverse_iterator(begin()); }
+  const_reverse_iterator crend() const noexcept { return rend(); }
+
+  bool empty() const noexcept { return size_ == 0; }
+  size_type size() const noexcept { return size_; }
+  size_type max_size() const noexcept {
+    return std::min<size_type>(Traits::max_size(alloc_),
+                               std::numeric_limits<difference_type>::max());
   }
 
-  const_reverse_iterator crbegin() const { return rbegin(); }
+  reference front() { return *begin(); }
+  const_reference front() const { return *begin(); }
+  reference back() { return *std::prev(end()); }
+  const_reference back() const { return *std::prev(end()); }
 
-  reverse_iterator rend() { return reverse_iterator(begin()); }
-
-  const_reverse_iterator rend() const {
-    return const_reverse_iterator(begin());
-  }
-
-  const_reverse_iterator crend() const { return rend(); }
-
-  bool empty() const { return element_count == 0; }
-
-  size_type size() const { return element_count; }
-
-  size_type max_size() const {
-    return std::numeric_limits<difference_type>::max();
-  }
-
-  reference front() {
-    if (empty())
-      throw std::out_of_range("List is empty");
-    return *head->get_element(0);
-  }
-
-  const_reference front() const {
-    if (empty())
-      throw std::out_of_range("List is empty");
-    return *head->get_element(0);
-  }
-
-  reference back() {
-    if (empty())
-      throw std::out_of_range("List is empty");
-    return *tail->get_element(tail->size - 1);
-  }
-
-  const_reference back() const {
-    if (empty())
-      throw std::out_of_range("List is empty");
-    return *tail->get_element(tail->size - 1);
-  }
-
-  reference insert_element_at(NodePointer node, size_type index,
-                              const T &value) {
-    T *elem_ptr = node->get_element(index);
-    std::allocator_traits<Allocator>::construct(get_allocator_ref(), elem_ptr,
-                                                value);
-    return *elem_ptr;
-  }
-
-  void destroy_element_at(NodePointer node, size_type index) {
-    std::allocator_traits<Allocator>::destroy(get_allocator_ref(),
-                                              node->get_element(index));
-  }
-
-  void push_front(const T &value) {
-    if (head == nullptr) {
-      head = create_node();
-      tail = head;
-    } else if (head->size == NodeMaxSize) {
-      NodePointer new_node = create_node();
-      new_node->next = head;
-      head->prev = new_node;
-      head = new_node;
-    }
-
-    for (size_type i = head->size; i > 0; --i) {
-      if (i < NodeMaxSize) {
-        T *dest = head->get_element(i);
-        T *src = head->get_element(i - 1);
-
-        std::allocator_traits<Allocator>::construct(get_allocator_ref(), dest,
-                                                    *src);
-
-        std::allocator_traits<Allocator>::destroy(get_allocator_ref(), src);
-      }
-    }
-
-    insert_element_at(head, 0, value);
-    ++head->size;
-    ++element_count;
-  }
-
-  void push_back(const T &value) {
-    if (tail == nullptr) {
-      tail = create_node();
-      head = tail;
-    } else if (tail->size == NodeMaxSize) {
-      NodePointer new_node = create_node();
-      tail->next = new_node;
-      new_node->prev = tail;
-      tail = new_node;
-    }
-
-    insert_element_at(tail, tail->size, value);
-    ++tail->size;
-    ++element_count;
-  }
-
-  void pop_front() {
-    if (empty())
-      return;
-
-    destroy_element_at(head, 0);
-    --head->size;
-    --element_count;
-
-    for (size_type i = 0; i < head->size; ++i) {
-      T *dest = head->get_element(i);
-      T *src = head->get_element(i + 1);
-
-      std::allocator_traits<Allocator>::construct(get_allocator_ref(), dest,
-                                                  *src);
-
-      std::allocator_traits<Allocator>::destroy(get_allocator_ref(), src);
-    }
-
-    if (head->size == 0) {
-      if (head == tail) {
-        destroy_node(head);
-        head = tail = nullptr;
-      } else {
-        NodePointer old_head = head;
-        head = head->next;
-        head->prev = nullptr;
-        destroy_node(old_head);
-      }
-    }
-  }
-
-  void pop_back() {
-    if (empty())
-      return;
-
-    destroy_element_at(tail, tail->size - 1);
-    --tail->size;
-    --element_count;
-
-    if (tail->size == 0) {
-      if (head == tail) {
-        destroy_node(tail);
-        head = tail = nullptr;
-      } else {
-        NodePointer old_tail = tail;
-        tail = tail->prev;
-        tail->next = nullptr;
-        destroy_node(old_tail);
-      }
-    }
-  }
+  void push_front(const T &value) { emplace_at(begin(), value); }
+  void push_front(T &&value) { emplace_at(begin(), std::move(value)); }
+  void push_back(const T &value) { emplace_at(end(), value); }
+  void push_back(T &&value) { emplace_at(end(), std::move(value)); }
+  void pop_front() noexcept { if (!empty()) erase(begin()); }
+  void pop_back() noexcept { if (!empty()) erase(std::prev(end())); }
 
   iterator insert(const_iterator pos, const T &value) {
-    if (pos == cend()) {
-      push_back(value);
-      return iterator(tail, tail->size - 1, this);
-    }
+    return emplace_at(pos, value);
+  }
 
-    if (pos == cbegin()) {
-      push_front(value);
-      return begin();
-    }
-
-    NodePointer node = pos.node;
-    size_type index = pos.index;
-
-    if (node->size < NodeMaxSize) {
-
-      for (size_type i = node->size; i > index; --i) {
-        T *dest = node->get_element(i);
-        T *src = node->get_element(i - 1);
-
-        std::allocator_traits<Allocator>::construct(get_allocator_ref(), dest,
-                                                    *src);
-
-        std::allocator_traits<Allocator>::destroy(get_allocator_ref(), src);
-      }
-
-      insert_element_at(node, index, value);
-      ++node->size;
-      ++element_count;
-      return iterator(node, index, this);
-    } else {
-
-      NodePointer new_node = create_node();
-      new_node->next = node->next;
-      if (node->next) {
-        node->next->prev = new_node;
-      }
-      new_node->prev = node;
-      node->next = new_node;
-
-      if (node == tail) {
-        tail = new_node;
-      }
-
-      size_type mid = NodeMaxSize / 2;
-
-      for (size_type i = 0; i < NodeMaxSize - mid; ++i) {
-        T *src = node->get_element(mid + i);
-
-        std::allocator_traits<Allocator>::construct(
-            get_allocator_ref(), new_node->get_element(i), *src);
-
-        std::allocator_traits<Allocator>::destroy(get_allocator_ref(), src);
-      }
-
-      new_node->size = NodeMaxSize - mid;
-      node->size = mid;
-
-      if (index < mid) {
-
-        for (size_type i = node->size; i > index; --i) {
-          T *dest = node->get_element(i);
-          T *src = node->get_element(i - 1);
-
-          std::allocator_traits<Allocator>::construct(get_allocator_ref(), dest,
-                                                      *src);
-
-          std::allocator_traits<Allocator>::destroy(get_allocator_ref(), src);
-        }
-
-        insert_element_at(node, index, value);
-        ++node->size;
-        ++element_count;
-        return iterator(node, index, this);
-      } else {
-
-        index -= mid;
-        for (size_type i = new_node->size; i > index; --i) {
-          T *dest = new_node->get_element(i);
-          T *src = new_node->get_element(i - 1);
-
-          std::allocator_traits<Allocator>::construct(get_allocator_ref(), dest,
-                                                      *src);
-
-          std::allocator_traits<Allocator>::destroy(get_allocator_ref(), src);
-        }
-
-        insert_element_at(new_node, index, value);
-        ++new_node->size;
-        ++element_count;
-        return iterator(new_node, index, this);
-      }
-    }
+  iterator insert(const_iterator pos, T &&value) {
+    return emplace_at(pos, std::move(value));
   }
 
   iterator insert(const_iterator pos, size_type count, const T &value) {
-    if (count == 0)
-      return iterator(pos.node, pos.index, pos.list);
-
-    if (pos == cbegin()) {
-      for (size_type i = 0; i < count; ++i) {
-        push_front(value);
-      }
-      return begin();
-    }
-
-    if (pos == cend()) {
-      iterator result = end();
-      for (size_type i = 0; i < count; ++i) {
-        push_back(value);
-        if (i == 0) {
-          result = iterator(tail, tail->size - 1, this);
-        }
-      }
-      return result;
-    }
-
-    const_iterator original_pos = pos;
-
-    iterator result = insert(pos, value);
-
-    for (size_type i = 1; i < count; ++i) {
-      pos = const_iterator(result.node, result.index + 1, result.list);
-      insert(pos, value);
-    }
-
-    return result;
+    unrolled_list added(count, value, alloc_);
+    return splice(pos, added);
   }
 
-  iterator erase(const_iterator pos) {
-    if (pos == cend() || empty())
-      return end();
-
-    NodePointer node = pos.node;
-    size_type index = pos.index;
-
-    destroy_element_at(node, index);
-
-    for (size_type i = index; i < node->size - 1; ++i) {
-      T *dest = node->get_element(i);
-      T *src = node->get_element(i + 1);
-
-      std::allocator_traits<Allocator>::construct(get_allocator_ref(), dest,
-                                                  *src);
-
-      std::allocator_traits<Allocator>::destroy(get_allocator_ref(), src);
-    }
-
-    --node->size;
-    --element_count;
-
-    if (node->size == 0) {
-
-      if (node == head && node == tail) {
-        destroy_node(node);
-        head = tail = nullptr;
-        return end();
-      } else if (node == head) {
-        head = head->next;
-        head->prev = nullptr;
-        NodePointer to_delete = node;
-        destroy_node(to_delete);
-        return begin();
-      } else if (node == tail) {
-        tail = tail->prev;
-        tail->next = nullptr;
-        NodePointer to_delete = node;
-        destroy_node(to_delete);
-        return end();
-      } else {
-        node->prev->next = node->next;
-        node->next->prev = node->prev;
-        NodePointer next_node = node->next;
-        destroy_node(node);
-        return iterator(next_node, 0, pos.list);
-      }
-    } else if (index == node->size) {
-
-      if (node->next) {
-        return iterator(node->next, 0, pos.list);
-      } else {
-        return end();
-      }
-    } else {
-
-      return iterator(node, index, pos.list);
-    }
+  template <std::input_iterator InputIt>
+  iterator insert(const_iterator pos, InputIt first, InputIt last) {
+    unrolled_list added(first, last, alloc_);
+    return splice(pos, added);
   }
 
-  iterator erase(const_iterator first, const_iterator last) {
-    if (first == last) {
-      return iterator(first.node, first.index, first.list);
-    }
-
-    NodePointer last_node = last.node;
-    size_type last_index = last.index;
-
-    NodePointer curr_node = first.node;
-    size_type curr_index = first.index;
-
-    while (curr_node != last_node || curr_index != last_index) {
-
-      iterator next = erase(const_iterator(curr_node, curr_index, first.list));
-
-      curr_node = next.node;
-      curr_index = next.index;
-    }
-
-    return iterator(last_node, last_index, first.list);
+  iterator insert(const_iterator pos, std::initializer_list<T> values) {
+    return insert(pos, values.begin(), values.end());
   }
 
-  void clear() {
-    while (!empty()) {
-      pop_front();
+  iterator erase(const_iterator pos) noexcept {
+    if (pos == end()) return end();
+    auto *node = static_cast<Node *>(pos.link);
+    iterator next(node, pos.slot);
+    ++next;
+    Traits::destroy(alloc_, node->at(pos.slot));
+    node->join(node->before[pos.slot], node->after[pos.slot]);
+    node->after[pos.slot] = node->free;
+    node->free = pos.slot;
+    --size_;
+    if (node->first == none) {
+      connect(node->prev, node->next);
+      destroy_node(node);
     }
+    return next;
+  }
+
+  iterator erase(const_iterator first, const_iterator last) noexcept {
+    while (first != last) first = erase(first);
+    return {last.link, last.slot};
+  }
+
+  void clear() noexcept {
+    while (!empty()) pop_back();
   }
 
   void swap(unrolled_list &other) noexcept(
-      std::allocator_traits<NodeAllocator>::is_always_equal::value) {
-    using std::swap;
-    swap(head, other.head);
-    swap(tail, other.tail);
-    swap(element_count, other.element_count);
-
-    if (std::allocator_traits<
-            NodeAllocator>::propagate_on_container_swap::value) {
-      swap(node_alloc, other.node_alloc);
+      Traits::propagate_on_container_swap::value || Traits::is_always_equal::value) {
+    if (this == &other) return;
+    if constexpr (Traits::propagate_on_container_swap::value) {
+      using std::swap;
+      swap(alloc_, other.alloc_);
+    } else if constexpr (!Traits::is_always_equal::value) {
+      if (alloc_ != other.alloc_)
+        throw std::invalid_argument("Cannot swap unequal allocators");
     }
+    swap_links(other);
+  }
+
+  friend void swap(unrolled_list &a, unrolled_list &b) noexcept(noexcept(a.swap(b))) {
+    a.swap(b);
   }
 
   bool operator==(const unrolled_list &other) const {
-    if (size() != other.size())
-      return false;
-
-    auto it1 = begin();
-    auto it2 = other.begin();
-
-    while (it1 != end()) {
-      if (*it1 != *it2)
-        return false;
-      ++it1;
-      ++it2;
-    }
-
-    return true;
+    return size_ == other.size_ && std::equal(begin(), end(), other.begin());
   }
-
-  bool operator!=(const unrolled_list &other) const {
-    return !(*this == other);
-  }
-
-  allocator_type get_allocator() const { return allocator_type(node_alloc); }
 
 private:
-  NodePointer head;
-  NodePointer tail;
-  size_type element_count;
-  NodeAllocator node_alloc;
+  mutable Link root_;
+  size_type size_ = 0;
+  [[no_unique_address]] Allocator alloc_{};
 
-  allocator_type &get_allocator_ref() {
-    return *reinterpret_cast<allocator_type *>(&node_alloc);
+  static void connect(Link *left, Link *right) noexcept {
+    left->next = right;
+    right->prev = left;
   }
 
-  NodePointer create_node() {
-    NodePointer new_node = node_alloc.allocate(1);
-    std::allocator_traits<NodeAllocator>::construct(node_alloc, new_node);
-    return new_node;
+  void take_before(Link *position, unrolled_list &other) noexcept {
+    if (other.empty()) return;
+    connect(position->prev, other.root_.next);
+    connect(other.root_.prev, position);
+    size_ += other.size_;
+    connect(&other.root_, &other.root_);
+    other.size_ = 0;
   }
 
-  void destroy_node(NodePointer node) {
-
-    for (size_type i = 0; i < node->size; ++i) {
-      destroy_element_at(node, i);
+  void restore_ends() noexcept {
+    if (empty()) {
+      connect(&root_, &root_);
+    } else {
+      root_.next->prev = &root_;
+      root_.prev->next = &root_;
     }
-    std::allocator_traits<NodeAllocator>::destroy(node_alloc, node);
-    node_alloc.deallocate(node, 1);
+  }
+
+  void swap_links(unrolled_list &other) noexcept {
+    using std::swap;
+    swap(root_.prev, other.root_.prev);
+    swap(root_.next, other.root_.next);
+    swap(size_, other.size_);
+    restore_ends();
+    other.restore_ends();
+  }
+
+  Node *create_node() {
+    NodeAllocator nodes(alloc_);
+    auto *node = NodeTraits::allocate(nodes, 1);
+    try {
+      NodeTraits::construct(nodes, node);
+    } catch (...) {
+      NodeTraits::deallocate(nodes, node, 1);
+      throw;
+    }
+    return node;
+  }
+
+  void destroy_node(Node *node) noexcept {
+    NodeAllocator nodes(alloc_);
+    NodeTraits::destroy(nodes, node);
+    NodeTraits::deallocate(nodes, node, 1);
+  }
+
+  template <typename... Args>
+  iterator construct(Node *node, Index right, Args &&...args) {
+    const Index slot = node->free;
+    const Index left = right == none ? node->last : node->before[right];
+    Traits::construct(alloc_, node->at(slot), std::forward<Args>(args)...);
+    node->free = node->after[slot];
+    node->join(left, slot);
+    node->join(slot, right);
+    ++size_;
+    return {node, slot};
+  }
+
+  template <typename... Args>
+  iterator emplace_at(const_iterator pos, Args &&...args) {
+    if (pos.link != &root_) {
+      auto *current = static_cast<Node *>(pos.link);
+      if (current->free != none)
+        return construct(current, pos.slot, std::forward<Args>(args)...);
+    }
+
+    if (pos.slot != pos.link->first) {
+      unrolled_list added(alloc_);
+      added.emplace_at(added.end(), std::forward<Args>(args)...);
+      return splice(pos, added);
+    }
+
+    if (pos.link->prev != &root_) {
+      auto *prev = static_cast<Node *>(pos.link->prev);
+      if (prev->free != none)
+        return construct(prev, none, std::forward<Args>(args)...);
+    }
+
+    auto *node = create_node();
+    try {
+      auto result = construct(node, none, std::forward<Args>(args)...);
+      connect(pos.link->prev, node);
+      connect(node, pos.link);
+      return result;
+    } catch (...) {
+      destroy_node(node);
+      throw;
+    }
+  }
+
+  iterator splice(const_iterator pos, unrolled_list &added) {
+    if (added.empty()) return {pos.link, pos.slot};
+    auto result = added.begin();
+    Link *right = pos.link;
+    if (pos.slot != right->first) {
+      auto first = iterator(right, pos.slot);
+      auto finish = iterator(right->next, right->next->first);
+      unrolled_list suffix(alloc_);
+      for (auto it = first; it != finish; ++it)
+        suffix.push_back(std::move_if_noexcept(*it));
+      erase(first, finish);
+      added.take_before(&added.root_, suffix);
+      right = finish.link;
+    }
+    take_before(right, added);
+    return result;
   }
 };
